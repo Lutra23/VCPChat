@@ -210,6 +210,7 @@ function classifyMsgToolRep(msg) {
     }
     const txt = extractText(msg.content);
     if (txt.includes('<<<[VCP_TOOL_BATCH_START:')) return 'hosted_receipt';
+    if (msg.role === 'assistant' && txt.includes('[历史工具行动')) return 'hosted_action_summary';
     if (txt.includes('<!-- VCP_TOOL_PAYLOAD -->') || txt.includes('<<<[TOOL_REQUEST]>>>')) return 'text_protocol';
     return 'none';
 }

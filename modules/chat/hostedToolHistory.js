@@ -1,4 +1,9 @@
 import { collectToolBatchRanges } from '../renderer/toolBatchRegions.js';
+import {
+    summarizeHostedTurn,
+    formatRecentActionBlock,
+    formatExternalInlineReceiptBatch,
+} from './hostedActionSummary.js';
 
 const ROLE_START = /^\s*<<<\[ROLE_DIVIDE_USER\]>>>\s*/u;
 const ROLE_END = /^\s*<<<\[END_ROLE_DIVIDE_USER\]>>>[ \t]*(?:\r?\n|$)/u;
@@ -177,14 +182,126 @@ function isExplicitHistoryCall(call) {
     }
 }
 
-function statusReceipt(receipt, count) {
-    // Old receipts may contain full visible output from an earlier setting. Only keep the status footer.
-    const start = '[本轮工具调用摘要:]';
-    const stop = '[本轮工具调用摘要结束]';
-    const i = receipt.lastIndexOf(start);
-    const j = receipt.lastIndexOf(stop);
-    if (i >= 0 && j > i && j - i <= 4096) return receipt.slice(i, j + stop.length);
-    return start + ' 已封存 ' + count + ' 条历史工具回执（非待执行指令）。' + stop;
+function projectSummariesOnlyTurns(base, turns, { preserveNativeFc = false } = {}) {
+    const projected = [];
+    const pendingParts = [];
+    const pendingSummaries = [];
+    let pendingReasoning = '';
+    let hasAssistant = false;
+
+    const flushPendingSummaries = () => {
+        if (!pendingSummaries.length) return;
+        const block = formatRecentActionBlock(pendingSummaries);
+        pendingSummaries.length = 0;
+        if (block) pendingParts.push(block);
+    };
+
+    const flushAssistant = ({ forceAttachments = false } = {}) => {
+        flushPendingSummaries();
+        const needsAttachments = forceAttachments && !hasAssistant && base.attachments?.length;
+        if (!pendingParts.length && !needsAttachments) {
+            pendingReasoning = '';
+            return;
+        }
+        projected.push({
+            ...base,
+            content: pendingParts.join('\n\n'),
+            ...(pendingReasoning ? { reasoning_content: pendingReasoning } : {}),
+            ...(hasAssistant ? { attachments: [] } : {}),
+        });
+        hasAssistant = true;
+        pendingParts.length = 0;
+        pendingReasoning = '';
+    };
+
+    for (const { content, receipt, tool_calls, reasoning_content, tool_results } of turns) {
+        const trimmedProse = typeof content === 'string' ? content.trim() : '';
+        if (!tool_calls) {
+            if (trimmedProse) {
+                flushPendingSummaries();
+                pendingParts.push(content);
+            }
+            if (reasoning_content) pendingReasoning = reasoning_content;
+            continue;
+        }
+
+        const nativeResults = preserveNativeFc
+            ? pairCompleteNativeResults(tool_calls, tool_results, { restoreArchive: true })
+            : null;
+
+        if (nativeResults) {
+            const keep = tool_calls.map(call => isExplicitHistoryCall(call));
+            if (keep.every(Boolean)) {
+                flushAssistant();
+                projected.push({
+                    ...base,
+                    content: trimmedProse ? content : '',
+                    ...(reasoning_content ? { reasoning_content } : {}),
+                    tool_calls,
+                    ...(hasAssistant ? { attachments: [] } : {}),
+                });
+                hasAssistant = true;
+                projected.push(...nativeResults);
+                continue;
+            }
+            const retained = tool_calls.filter((_, i) => keep[i]);
+            if (retained.length > 0) {
+                if (trimmedProse) {
+                    flushPendingSummaries();
+                    pendingParts.push(content);
+                } else {
+                    flushPendingSummaries();
+                }
+                // Changed call sets must not inherit the original batch's reasoning signature.
+                projected.push({
+                    ...base,
+                    content: pendingParts.join('\n\n'),
+                    tool_calls: retained,
+                    ...(hasAssistant ? { attachments: [] } : {}),
+                });
+                hasAssistant = true;
+                pendingParts.length = 0;
+                pendingReasoning = '';
+                projected.push(...nativeResults.filter((_, i) => keep[i]));
+                const skipCallIds = new Set(retained.map(c => c.id));
+                const droppedSummary = summarizeHostedTurn({
+                    tool_calls,
+                    tool_results,
+                    receipt,
+                    skipCallIds,
+                    keepExplicitInlineOnly: true,
+                });
+                if (droppedSummary.items.length) pendingSummaries.push(droppedSummary);
+                continue;
+            }
+        }
+
+        // Ordinary completed batch (or damaged/incomplete batch under summariesOnly):
+        // project compact assistant action trail without leaking private args, archives, or old visible non-ink output.
+        if (trimmedProse) {
+            flushPendingSummaries();
+            pendingParts.push(content);
+            pendingReasoning = '';
+        }
+        const summary = summarizeHostedTurn({
+            tool_calls,
+            tool_results,
+            receipt,
+            keepExplicitInlineOnly: true,
+        });
+        if (summary.items.length) pendingSummaries.push(summary);
+        if (!nativeResults && summary.inlineBlocks.length > 0) {
+            flushAssistant();
+            projected.push({
+                role: 'user',
+                content: formatExternalInlineReceiptBatch(summary.inlineBlocks, summary.timestamp),
+            });
+        }
+    }
+
+    flushAssistant({ forceAttachments: true });
+    if (!hasAssistant && base.attachments?.length) projected.unshift({ ...base, content: '' });
+    return projected;
 }
 
 /** Replay prose and sealed receipts; native call IDs replay only when intact & enabled. */
@@ -197,29 +314,16 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
     delete base.reasoning_content;
     const flat = assistantSegments.map(segment => segment?.content ?? '').join('');
     if (typeof base.content === 'string' && flat !== base.content) return [base];
+    const turns = splitHostedAssistantTurns(assistantSegments);
+    if (summariesOnly && !onSealedCalls) {
+        return projectSummariesOnlyTurns(base, turns, { preserveNativeFc });
+    }
     const projected = [];
     let hasAssistant = false;
-    for (const { content, receipt, tool_calls, reasoning_content, tool_results } of splitHostedAssistantTurns(assistantSegments)) {
+    for (const { content, receipt, tool_calls, reasoning_content, tool_results } of turns) {
         const nativeResults = preserveNativeFc && !onSealedCalls
             ? pairCompleteNativeResults(tool_calls, tool_results, { restoreArchive: true })
             : null;
-        // Only project a completed transaction. Never rewrite the stored segments or a compression audit.
-        if (tool_calls && nativeResults && summariesOnly) {
-            const keep = tool_calls.map(call => isExplicitHistoryCall(call));
-            if (!keep.every(Boolean)) {
-                const retained = tool_calls.filter((_, i) => keep[i]);
-                if (content.trim() || retained.length || (!hasAssistant && base.attachments?.length)) {
-                    // Changed call sets must not inherit the original batch's reasoning signature.
-                    projected.push({ ...base, content: content.trim() ? content : '',
-                        ...(retained.length ? { tool_calls: retained } : {}),
-                        ...(hasAssistant ? { attachments: [] } : {}) });
-                    hasAssistant = true;
-                }
-                projected.push(...nativeResults.filter((_, i) => keep[i]));
-                projected.push({ role: 'user', content: statusReceipt(receipt, tool_calls.length) });
-                continue;
-            }
-        }
         if (tool_calls && nativeResults) {
             projected.push({
                 ...base,
@@ -236,15 +340,13 @@ export function expandHostedHistoryMessage(message, { onSealedCalls, preserveNat
             projected.push({
                 ...base,
                 content,
-                ...(!onSealedCalls && !(summariesOnly && tool_calls) && reasoning_content ? { reasoning_content } : {}),
+                ...(!onSealedCalls && reasoning_content ? { reasoning_content } : {}),
                 ...(hasAssistant ? { attachments: [] } : {}),
             });
             hasAssistant = true;
         }
         if (tool_calls) {
-            // A damaged native batch may contain old visible output; do not bypass the off policy.
-            const entry = { role: 'user', content: summariesOnly && !onSealedCalls
-                ? statusReceipt(receipt, tool_calls.length) : receipt };
+            const entry = { role: 'user', content: receipt };
             onSealedCalls?.(tool_calls, entry);
             projected.push(entry);
         }
